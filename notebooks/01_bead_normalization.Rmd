@@ -1,0 +1,177 @@
+---
+title: "1. Bead forward scatter: gain correction and normalization"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: kable
+---
+
+```{r setup, include = FALSE}
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 10, fig.height = 5, dpi = 150)
+```
+
+```{r packages}
+library(tidyverse)
+source("R/calibration_functions.R")
+```
+
+## Purpose
+
+Prepare the bead data used to train the Mie-based calibration of the four
+SeaFlow instruments (#740, #751, #989 and #130). For each instrument, this
+notebook:
+
+1. reads the median forward scatter (`fsc.med`) of each bead population,
+2. corrects runs acquired in **coastal** mode onto the **oligo** gain,
+3. converts SeaFlow log data to linear scale, and
+4. normalizes forward scatter to 1 µm beads.
+
+## Data
+
+`data/beads/<instrument>-summary.csv` were copied from
+[`seaflow-virtualcore/1.bead_calibration`](https://github.com/seaflow-uw/seaflow-virtualcore).
+Each row summarizes one EVT file: the bead population was gated on an
+FSC vs PE cytogram, and the median and quantiles of forward scatter
+(`fsc_small`) were computed. The raw EVT files are no longer available; the
+cytograms used for gating are in `data/beads/cytograms/`.
+
+* **740, 751, 989** (February–March 2017): polystyrene beads of 0.35, 0.53,
+  0.75, 1, 1.83, 3.1 and 5.7 µm, each run in *oligo* and *coastal* mode (two
+  different forward scatter gains). The bead size and mode are encoded in the
+  file name, where the two smallest beads are labelled with their nominal
+  sizes (`0.3um`, `0.5um`). These are the same beads as on #130, so their
+  diameters are set to 0.35 and 0.53 µm.
+* **130** (2021): beads of 0.35, 0.53, 0.75, 1, 1.83, 3.1 and 5.7 µm, run on
+  2021-04-28 and 2021-05-26 with the same settings, so no gain correction is
+  needed.
+
+```{r read}
+read_beads <- function(inst) {
+  df <- read_csv(sprintf("data/beads/%s-summary.csv", inst),
+                 show_col_types = FALSE)
+  if (inst == "130") {
+    df <- df %>% mutate(regime = "oligo", session = experiment)
+  } else {
+    df <- df %>%
+      mutate(regime  = str_extract(file, "oligo|coastal"),
+             size    = as.numeric(str_match(file, "_([0-9.]+)um")[, 2]),
+             size    = case_when(size == 0.3 ~ 0.35,
+                                 size == 0.5 ~ 0.53,
+                                 TRUE ~ size),
+             session = str_extract(file, "\\d{4}-\\d{2}-\\d{2}"))
+  }
+  df %>% transmute(instrument = inst, file, session, regime, size,
+                   n_beads = beads, fsc.med)
+}
+
+beads_raw <- map_dfr(INSTRUMENTS, read_beads)
+
+beads_raw %>% count(instrument, regime, size) %>%
+  pivot_wider(names_from = size, values_from = n, names_sort = TRUE,
+              values_fill = 0)
+```
+
+The 0.18 µm beads were only run on #751 and sit at the detection limit
+(fsc.med ≈ 2800), so they are excluded, as in Ribalet et al. (2019).
+
+```{r exclude}
+beads_raw <- beads_raw %>% filter(size > 0.2)
+```
+
+## Gain correction (coastal → oligo)
+
+In coastal mode the forward-scatter gain is lower. Because SeaFlow records
+scatter on a log scale, a change in gain is a constant **offset** in channel
+units. For each instrument, the offset is the mean difference between oligo
+and coastal `fsc.med` over the bead sizes measured in both modes. It is added
+to the coastal values so that they match oligo.
+
+```{r offset}
+offsets <- beads_raw %>%
+  filter(instrument != "130") %>%
+  group_by(instrument, regime, size) %>%
+  summarise(fsc = mean(fsc.med), .groups = "drop") %>%
+  pivot_wider(names_from = regime, values_from = fsc) %>%
+  filter(!is.na(oligo), !is.na(coastal)) %>%
+  group_by(instrument) %>%
+  summarise(offset = mean(oligo - coastal),
+            offset_sd = sd(oligo - coastal),
+            n_sizes = n())
+offsets
+```
+
+```{r apply-offset}
+beads <- beads_raw %>%
+  left_join(offsets %>% select(instrument, offset), by = "instrument") %>%
+  mutate(offset   = replace_na(offset, 0),
+         fsc_corr = if_else(regime == "coastal", fsc.med + offset, fsc.med))
+```
+
+```{r plot-offset, fig.height = 4}
+beads %>%
+  filter(instrument != "130") %>%
+  pivot_longer(c(fsc.med, fsc_corr), names_to = "step", values_to = "fsc") %>%
+  mutate(step = recode(step, fsc.med = "before correction",
+                       fsc_corr = "after correction")) %>%
+  mutate(step = fct_relevel(step, "before correction")) %>%
+  ggplot(aes(size, fsc, colour = regime)) +
+  geom_point(size = 2.5, alpha = 0.8) +
+  scale_x_log10(breaks = unique(beads$size)) +
+  facet_grid(step ~ instrument) +
+  labs(x = "Bead diameter (µm)", y = "fsc_small (channel, log scale)",
+       colour = "Mode") +
+  theme_calib()
+```
+
+## Linear scale and normalization to 1 µm beads
+
+SeaFlow stores 3.5 decades of log data on a 16-bit scale; data are converted
+to linear scale with `10^((x / 2^16) * 3.5)`. Forward scatter is then divided
+by the mean linear forward scatter of the 1 µm beads of the same instrument.
+
+```{r normalize}
+beads <- beads %>%
+  mutate(fsc_lin = seaflow_linear(fsc_corr)) %>%
+  group_by(instrument) %>%
+  mutate(norm_fsc = fsc_lin / mean(fsc_lin[size == 1])) %>%
+  ungroup()
+```
+
+```{r plot-normalized}
+beads %>%
+  mutate(instrument = factor(instrument, INSTRUMENTS)) %>%
+  ggplot(aes(norm_fsc, size, colour = instrument)) +
+  geom_point(size = 2.5, alpha = 0.7) +
+  scale_x_scatter() +
+  scale_y_log10(breaks = unique(beads$size)) +
+  labs(x = "Forward scatter normalized to 1 µm beads",
+       y = "Bead diameter (µm)", colour = "SeaFlow") +
+  theme_calib()
+```
+
+Mean normalized scatter per bead size (all instruments):
+
+```{r table}
+beads %>%
+  group_by(instrument, size) %>%
+  summarise(norm_fsc = signif(mean(norm_fsc), 3), .groups = "drop") %>%
+  pivot_wider(names_from = instrument, values_from = norm_fsc)
+```
+
+Note that 1.83 µm and 3.1 µm beads give almost the same forward scatter on
+every instrument. Mie theory predicts this plateau for high-index polystyrene
+particles (see notebook 2).
+
+## Output
+
+```{r write}
+write_csv(beads, "data/processed/beads_normalized.csv")
+write_csv(offsets, "output/coastal_offsets.csv")
+```
+
+```{r session}
+sessionInfo()
+```

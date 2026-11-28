@@ -1,0 +1,353 @@
+---
+title: "2. Mie-based calibration and polynomial conversion"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: kable
+---
+
+```{r setup, include = FALSE}
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 10, fig.height = 5, dpi = 150)
+```
+
+```{r packages}
+library(tidyverse)
+source("R/mie_theory.R")
+source("R/calibration_functions.R")
+beads <- read_csv("data/processed/beads_normalized.csv",
+                  col_types = cols(instrument = "c"))
+```
+
+## Approach
+
+The optical geometry of SeaFlow is complicated by scatter occurring within the
+sample stream, so Mie theory cannot predict absolute scatter. Following
+Ribalet et al. (2019), the Mie-predicted intensity *I* of a homogeneous
+sphere is linked to the normalized forward scatter *s* measured by each
+instrument by a two-parameter power law:
+
+$$ s = \left( \frac{I}{c} \right)^{b} $$
+
+*c* and *b* are fitted for each instrument using the beads of known diameter
+and refractive index. The same optical parameters are used for all
+instruments:
+
+```{r params}
+tibble(parameter = c("laser wavelength (nm)", "numerical aperture",
+                     "refractive index of medium", "refractive index of beads",
+                     "collection angles"),
+       value = c(MIE$wl, MIE$na, MIE$nm, MIE$np_beads,
+                 sprintf("%.1f° to 5.7° (scatter bar)",
+                         asin(MIE$na / MIE$nm) * 180 / pi)))
+```
+
+As in the original Matlab code, the size parameter is computed from the
+wavelength in vacuum (*x = 2πr/λ*).
+
+## Fitting *c* and *b* on beads
+
+The parameters minimize the squared difference between observed and predicted
+scatter on a log scale. That makes the fit an ordinary linear regression,
+`log(s) = b·log(I) − b·log(c)`, so the solution is exact and reproducible
+(no stochastic optimizer). Every bead run is one observation.
+
+```{r mie-beads}
+mie_beads <- tibble(size = sort(unique(beads$size))) %>%
+  mutate(I = mie_fsc(size, MIE$np_beads))
+beads <- beads %>% left_join(mie_beads, by = "size")
+```
+
+```{r fit}
+fits <- beads %>%
+  group_by(instrument) %>%
+  group_map(~ c(instrument = .y$instrument,
+                fit_calibration(.x$norm_fsc, .x$I)))
+names(fits) <- map_chr(fits, "instrument")
+
+params <- map_dfr(fits, ~ tibble(instrument = .x$instrument,
+                                 c = .x$c, b = .x$b, b_se = .x$b_se,
+                                 r_squared = .x$r_squared,
+                                 rmse_log10 = .x$rmse_log10,
+                                 n_beads = .x$n)) %>%
+  mutate(instrument = factor(instrument, INSTRUMENTS)) %>%
+  arrange(instrument) %>%
+  mutate(instrument = as.character(instrument),
+         wl = MIE$wl, na = MIE$na, nm = MIE$nm, np_beads = MIE$np_beads)
+
+params %>% mutate(across(where(is.numeric), ~ signif(.x, 4)))
+```
+
+```{r plot-fit, fig.height = 4.5}
+d_beads <- 10^seq(log10(0.2), log10(8), length.out = 600)
+mie_bead_curve <- tibble(d = d_beads, I = mie_fsc(d_beads, MIE$np_beads))
+
+curves_beads <- params %>%
+  select(instrument, c, b) %>%
+  crossing(mie_bead_curve) %>%
+  mutate(s = calibrated_scatter(I, c, b))
+
+ggplot() +
+  geom_path(data = curves_beads, aes(s, d), colour = "red3") +
+  geom_point(data = beads, aes(norm_fsc, size, fill = regime),
+             shape = 21, size = 2.5, alpha = 0.7) +
+  scale_x_scatter() +
+  scale_y_log10(breaks = c(0.2, 0.5, 1, 2, 5)) +
+  facet_wrap(~ factor(instrument, INSTRUMENTS), nrow = 1) +
+  labs(x = "Normalized forward scatter", y = "Diameter (µm)",
+       fill = "Mode",
+       caption = "Red: calibrated Mie theory for polystyrene beads (n = 1.603)") +
+  theme_calib()
+ggsave("output/figures/mie_beads_fit.png", width = 12, height = 4.5, dpi = 300)
+```
+
+## Comparing the training across instruments
+
+No culture data were collected on #989 and #130, so their calibration cannot
+be tested directly against cells. Instead, we check that the beads are
+reproduced as well on #989 and #130 as on #740 and #751, where the calibration
+was tested with cultures (notebook 3).
+
+### Fit statistics
+
+`rmse_log10` is the root-mean-square residual in log10 units of scatter
+(0.1 ≈ 26 % error in scatter).
+
+```{r stats}
+params %>% select(instrument, b, b_se, r_squared, rmse_log10, n_beads) %>%
+  mutate(across(where(is.numeric), ~ signif(.x, 3)))
+```
+
+### Residuals by bead size
+
+```{r residuals, fig.height = 4}
+resid <- beads %>%
+  left_join(params %>% select(instrument, c, b), by = "instrument") %>%
+  mutate(pred = calibrated_scatter(I, c, b),
+         fold = norm_fsc / pred)
+
+resid %>%
+  ggplot(aes(factor(size), fold, colour = factor(instrument, INSTRUMENTS))) +
+  geom_hline(yintercept = 1, linetype = 2) +
+  geom_point(position = position_dodge(width = 0.6), size = 2.5, alpha = 0.7) +
+  scale_y_log10(breaks = c(0.6, 0.7, 0.8, 0.9, 1, 1.1, 1.25, 1.5)) +
+  labs(x = "Bead diameter (µm)", y = "Observed / predicted scatter",
+       colour = "SeaFlow") +
+  theme_calib()
+ggsave("output/figures/bead_residuals.png", width = 8, height = 4, dpi = 300)
+```
+
+```{r resid-table}
+resid %>%
+  group_by(instrument, size) %>%
+  summarise(fold = mean(fold), .groups = "drop") %>%
+  mutate(fold = round(fold, 2)) %>%
+  pivot_wider(names_from = instrument, values_from = fold) %>%
+  select(size, all_of(INSTRUMENTS))
+```
+
+### Bead diameter retrieved from scatter
+
+To express the residuals in diameter, each bead's observed scatter is
+converted back to a diameter using the calibrated bead Mie curve of its
+instrument. The curve is not monotonic above ~1.5 µm (note the 1.83–3.1 µm
+plateau), so the search is limited to between half and twice the nominal
+diameter, keeping the closest match.
+
+```{r retrieval}
+retrieve_d <- function(s_obs, nominal, curve) {
+  cand <- curve %>% filter(d >= nominal / 2, d <= nominal * 2)
+  cand$d[which.min(abs(log(cand$s) - log(s_obs)))]
+}
+
+retrieved <- resid %>%
+  rowwise() %>%
+  mutate(d_retrieved = retrieve_d(norm_fsc, size,
+                                  curves_beads[curves_beads$instrument == instrument, ])) %>%
+  ungroup() %>%
+  mutate(error_pct = 100 * (d_retrieved - size) / size)
+
+retrieved %>%
+  group_by(instrument) %>%
+  summarise(mean_abs_error_pct = mean(abs(error_pct)),
+            max_abs_error_pct = max(abs(error_pct))) %>%
+  mutate(instrument = factor(instrument, INSTRUMENTS)) %>% arrange(instrument) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 1)))
+```
+
+```{r retrieval-plot, fig.height = 4}
+retrieved %>%
+  ggplot(aes(factor(size), error_pct, colour = factor(instrument, INSTRUMENTS))) +
+  geom_hline(yintercept = 0, linetype = 2) +
+  geom_point(position = position_dodge(width = 0.6), size = 2.5, alpha = 0.7) +
+  labs(x = "Bead diameter (µm)", y = "Retrieved − nominal diameter (%)",
+       colour = "SeaFlow") +
+  theme_calib()
+ggsave("output/figures/bead_diameter_retrieval.png", width = 8, height = 4, dpi = 300)
+```
+
+## Calibration curves for phytoplankton
+
+The fitted *c* and *b* are applied to Mie curves computed for cells with
+refractive indices of 1.36, 1.38 and 1.41. These cover the range for marine
+phytoplankton (Lehmuskero et al. 2018), with 1.38 as the central value. A lower
+refractive index gives a larger diameter for the same scatter, so 1.36 gives
+the **upper** bound (`upr`) and 1.41 the **lower** bound (`lwr`). Curves are
+kept over normalized scatter `r SCATTER_RANGE[1]` – `r SCATTER_RANGE[2]`.
+
+```{r mie-cells}
+mie_cells <- map_dfr(names(NP_CELLS), ~ tibble(index = .x, np = NP_CELLS[[.x]],
+                                               d = D_GRID,
+                                               I = mie_fsc(D_GRID, NP_CELLS[[.x]])))
+
+curves <- params %>%
+  select(instrument, c, b) %>%
+  crossing(mie_cells) %>%
+  mutate(s = calibrated_scatter(I, c, b)) %>%
+  filter(s >= SCATTER_RANGE[1], s <= SCATTER_RANGE[2])
+```
+
+## Polynomial conversion
+
+So collaborators don't need to run Mie theory, each curve is summarized by a
+polynomial in log space:
+
+$$ \log_{10}(d) = \sum_{k=0}^{K} a_k \, [\log_{10}(s)]^k $$
+
+The Mie curves for cells oscillate slightly (Mie resonances), and the
+polynomial acts as a smoother. We use the simplest polynomial that follows the
+curve closely compared with the other sources of uncertainty: **degree 4**.
+
+The table compares degrees 2–10 on curves resampled evenly in log10(scatter).
+AIC and BIC keep decreasing up to degree 10. The target is an exact Mie curve
+with no noise, so the residuals are systematic resonance wiggles, not random
+error, and information criteria always reward fitting more of them. They can't
+select a parsimonious degree here. With degree 4, the error added by the
+polynomial (RMSE ≤ 0.04 log10, ≈ 9 %) is small compared with the spread
+between the n = 1.36 and n = 1.41 curves. Higher degrees mostly track the
+resonances.
+
+```{r degree}
+POLY_DEGREE <- 4
+
+degree_table <- curves %>%
+  group_by(instrument, index) %>%
+  group_modify(~ {
+    x <- log10(.x$s); y <- log10(.x$d)
+    xs <- seq(min(x), max(x), length.out = 200)
+    ys <- approx(x, y, xs, ties = mean)$y
+    map_dfr(2:10, function(k) {
+      m <- lm(ys ~ poly(xs, k, raw = TRUE))
+      tibble(degree = k, rmse = sqrt(mean(residuals(m)^2)),
+             max_abs = max(abs(residuals(m))), AIC = AIC(m), BIC = BIC(m))
+    })
+  }) %>%
+  ungroup()
+
+degree_table %>%
+  group_by(instrument, index) %>%
+  mutate(dAIC = AIC - min(AIC), dBIC = BIC - min(BIC)) %>%
+  group_by(degree) %>%
+  summarise(rmse_log10 = max(rmse), max_abs_log10 = max(max_abs),
+            mean_dAIC = mean(dAIC), mean_dBIC = mean(dBIC)) %>%
+  mutate(across(where(is.numeric), ~ signif(.x, 3)))
+```
+
+```{r degree-plot, fig.height = 3.5}
+degree_table %>%
+  ggplot(aes(degree, rmse, colour = factor(instrument, INSTRUMENTS))) +
+  geom_line() + geom_point() +
+  geom_vline(xintercept = POLY_DEGREE, linetype = 2) +
+  facet_wrap(~ index) +
+  labs(y = "RMSE (log10 diameter)", colour = "SeaFlow") +
+  theme_calib()
+```
+
+Carbon quotas are derived from diameter assuming spherical cells and the
+carbon-to-volume relationship of Menden-Deuer & Lessard (2000) for protists
+< 3000 µm³: Qc (pgC cell⁻¹) = 0.261 × V⁰·⁸⁶⁰. Because
+`log10(Qc) = log10(0.261) + 0.860·(log10(π/6) + 3·log10(d))`, the Qc
+polynomial is an exact linear transform of the diameter polynomial, so the two
+are always consistent.
+
+```{r poly}
+poly <- curves %>%
+  group_by(instrument, index, np) %>%
+  group_modify(~ {
+    f <- fit_polynomial(.x$s, .x$d, POLY_DEGREE)
+    coef_d  <- f$coef
+    coef_qc <- qc_coef_from_diameter_coef(coef_d)
+    bind_rows(
+      tibble(variable = "diameter", unit = "um", rmse_log10 = f$rmse_log10,
+             max_abs_log10 = f$max_abs_log10, k = seq_along(coef_d) - 1,
+             coef = coef_d),
+      tibble(variable = "Qc", unit = "pgC/cell", rmse_log10 = 3 * QC$b * f$rmse_log10,
+             max_abs_log10 = 3 * QC$b * f$max_abs_log10, k = seq_along(coef_qc) - 1,
+             coef = coef_qc))
+  }) %>%
+  ungroup() %>%
+  mutate(scatter_min = SCATTER_RANGE[1], scatter_max = SCATTER_RANGE[2],
+         degree = POLY_DEGREE) %>%
+  pivot_wider(names_from = k, values_from = coef, names_prefix = "a") %>%
+  mutate(instrument = factor(instrument, INSTRUMENTS),
+         index = factor(index, c("lwr", "mid", "upr"))) %>%
+  arrange(variable, instrument, index) %>%
+  mutate(across(c(instrument, index), as.character))
+
+poly %>% select(variable, instrument, index, np, rmse_log10, starts_with("a")) %>%
+  mutate(across(where(is.numeric), ~ signif(.x, 4)))
+```
+
+```{r plot-curves, fig.height = 5}
+s_grid <- 10^seq(log10(SCATTER_RANGE[1]), log10(SCATTER_RANGE[2]), length.out = 300)
+diam_poly <- poly %>% filter(variable == "diameter")
+pred_poly <- map_dfr(seq_len(nrow(diam_poly)), function(i) {
+  a <- unlist(diam_poly[i, grep("^a[0-9]+$", names(diam_poly))])
+  tibble(instrument = diam_poly$instrument[i], index = diam_poly$index[i],
+         s = s_grid, d = 10^eval_poly(a, log10(s_grid)))
+})
+
+ggplot() +
+  geom_path(data = curves, aes(s, d, group = index), colour = "grey60") +
+  geom_line(data = pred_poly, aes(s, d, colour = index), linewidth = 0.9) +
+  scale_colour_manual(values = c(lwr = "steelblue", mid = "red3", upr = "darkorange"),
+                      labels = c(lwr = "n = 1.41", mid = "n = 1.38", upr = "n = 1.36")) +
+  scale_x_scatter() +
+  scale_y_log10(breaks = c(0.2, 0.5, 1, 2, 5, 10, 20, 50)) +
+  facet_wrap(~ factor(instrument, INSTRUMENTS), nrow = 1) +
+  labs(x = "Normalized forward scatter", y = "Equivalent spherical diameter (µm)",
+       colour = "Polynomial",
+       caption = "Grey: calibrated Mie theory; coloured: polynomial fit") +
+  theme_calib() + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+ggsave("output/figures/calibration_curves.png", width = 13, height = 5, dpi = 300)
+```
+
+All four instruments overlaid (n = 1.38):
+
+```{r plot-compare, fig.height = 4.5, fig.width = 6}
+pred_poly %>% filter(index == "mid") %>%
+  ggplot(aes(s, d, colour = factor(instrument, INSTRUMENTS))) +
+  geom_line(linewidth = 0.9) +
+  scale_x_scatter() +
+  scale_y_log10(breaks = c(0.2, 0.5, 1, 2, 5, 10, 20)) +
+  labs(x = "Normalized forward scatter", y = "Equivalent spherical diameter (µm)",
+       colour = "SeaFlow") +
+  theme_calib() + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+ggsave("output/figures/calibration_curves_compared.png", width = 6, height = 4.5, dpi = 300)
+```
+
+## Output
+
+```{r write}
+write_csv(params, "output/calibration_parameters.csv")
+write_csv(poly, "output/polynomial_coefficients.csv")
+write_csv(retrieved %>% select(instrument, file, regime, size, norm_fsc, I,
+                               pred_scatter = pred, fold, d_retrieved, error_pct),
+          "output/bead_fit_residuals.csv")
+```
+
+```{r session}
+sessionInfo()
+```

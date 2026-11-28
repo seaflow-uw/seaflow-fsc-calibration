@@ -1,0 +1,210 @@
+---
+title: "3. Testing the calibration with phytoplankton cultures"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: kable
+---
+
+```{r setup, include = FALSE}
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 10, fig.height = 5, dpi = 150)
+```
+
+```{r packages}
+library(tidyverse)
+source("R/calibration_functions.R")
+source("R/apply_calibration.R")
+coefs <- read_calibration("output/polynomial_coefficients.csv")
+```
+
+## Purpose
+
+The calibration was trained **only on beads** (notebook 2). Here it is tested
+on phytoplankton cultures whose cell diameter or carbon quota was measured
+independently. Culture data exist only for SeaFlow **#740** (size and carbon)
+and **#751** (carbon).
+
+Predictions use the polynomials in `output/polynomial_coefficients.csv` with
+n = 1.38 (`mid`). The band between n = 1.41 (`lwr`) and n = 1.36 (`upr`)
+shows the uncertainty due to the refractive index.
+
+Statistics are computed on log10 values. `bias` is the mean log10
+(predicted/observed) back-transformed to a ratio, `rmse_log10` is the
+root-mean-square of log10(predicted/observed), and `within_band` counts the
+cultures whose observed value falls between the `lwr` and `upr` predictions.
+
+```{r stats-fun}
+predict_all <- function(df, inst, fun) {
+  df %>% mutate(
+    pred_mid = fun(norm_fsc, inst, "mid", coefs),
+    pred_lwr = fun(norm_fsc, inst, "lwr", coefs),
+    pred_upr = fun(norm_fsc, inst, "upr", coefs))
+}
+
+score <- function(df) {
+  df %>% summarise(
+    n = n(),
+    bias = 10^mean(log10(pred_mid / observed)),
+    rmse_log10 = sqrt(mean(log10(pred_mid / observed)^2)),
+    r_log = cor(log10(pred_mid), log10(observed)),
+    within_band = sum(observed >= pred_lwr & observed <= pred_upr))
+}
+```
+
+## Cell diameter (SeaFlow #740)
+
+Cell diameters of eukaryotic cultures were measured with a Coulter Counter.
+Values for *Prochlorococcus* and *Synechococcus* are literature/microscopy
+estimates (see `data/README.md`). Forward scatter in
+`data/cultures/scatter_calibration.csv` is on linear scale, and `fsc.beads` is
+the forward scatter of the 1 µm beads run with each culture.
+
+*Phaeodactylum tricornutum* is excluded because its cells are not spherical.
+Only cultures with SeaFlow forward scatter are kept.
+
+```{r size-data}
+size <- read_csv("data/cultures/scatter_calibration.csv", show_col_types = FALSE) %>%
+  filter(!is.na(fsc), species != "Phaeodactylum tricornutum") %>%
+  mutate(norm_fsc = fsc / fsc.beads,
+         norm_fsc_sd = fsc.sd / fsc.beads) %>%
+  group_by(species) %>%
+  summarise(observed = mean(diameter), observed_sd = mean(diameter.sd),
+            norm_fsc_sd = sd(norm_fsc) , norm_fsc = mean(norm_fsc),
+            n_samples = n(), .groups = "drop") %>%
+  predict_all("740", fsc_to_diameter) %>%
+  arrange(norm_fsc)
+
+size %>% mutate(across(where(is.numeric), ~ signif(.x, 3)))
+```
+
+Beads span 0.3–5.7 µm, so the calibration for *Geminifera cryophila* (11.5 µm)
+and *Thalassiosira weissflogii* (15.8 µm) is an extrapolation in diameter. Both
+are shown, and statistics are given with and without them.
+
+```{r size-stats}
+bind_rows(
+  size %>% score() %>% mutate(subset = "all cultures"),
+  size %>% filter(observed <= 6) %>% score() %>% mutate(subset = "diameter <= 6 µm (bead range)")) %>%
+  select(subset, everything()) %>%
+  mutate(across(where(is.numeric), ~ signif(.x, 3)))
+```
+
+```{r size-plot, fig.height = 5}
+curve_740 <- tibble(s = 10^seq(log10(SCATTER_RANGE[1]), log10(SCATTER_RANGE[2]),
+                               length.out = 400)) %>%
+  mutate(mid = fsc_to_diameter(s, "740", "mid", coefs),
+         lwr = fsc_to_diameter(s, "740", "lwr", coefs),
+         upr = fsc_to_diameter(s, "740", "upr", coefs))
+
+p1 <- ggplot(size, aes(norm_fsc, observed)) +
+  geom_ribbon(data = curve_740, aes(x = s, ymin = lwr, ymax = upr),
+              inherit.aes = FALSE, fill = "grey85") +
+  geom_line(data = curve_740, aes(s, mid), colour = "red3", linewidth = 0.9) +
+  geom_errorbar(aes(ymin = observed - observed_sd, ymax = observed + observed_sd),
+                colour = "grey50", width = 0) +
+  geom_point(aes(fill = species), shape = 21, size = 3) +
+  scale_x_scatter(limits = c(0.002, 20)) +
+  scale_y_log10(breaks = c(0.2, 0.5, 1, 2, 5, 10, 20)) +
+  labs(x = "Normalized forward scatter", y = "Cell diameter (µm)",
+       title = "SeaFlow #740", fill = NULL) +
+  theme_calib() + theme(legend.text = element_text(face = "italic", size = 8))
+
+p2 <- ggplot(size, aes(observed, pred_mid)) +
+  geom_abline(linetype = 2) +
+  geom_errorbar(aes(ymin = pred_lwr, ymax = pred_upr), colour = "grey50", width = 0) +
+  geom_point(aes(fill = species), shape = 21, size = 3, show.legend = FALSE) +
+  scale_x_log10(breaks = c(0.5, 1, 2, 5, 10, 20)) +
+  scale_y_log10(breaks = c(0.5, 1, 2, 5, 10, 20)) +
+  coord_equal() +
+  labs(x = "Observed diameter (µm)", y = "Predicted diameter (µm)") +
+  theme_calib()
+
+gridExtra::grid.arrange(p1, p2, ncol = 2, widths = c(1.4, 1))
+ggsave("output/figures/culture_diameter_740.png",
+       gridExtra::arrangeGrob(p1, p2, ncol = 2, widths = c(1.4, 1)),
+       width = 12, height = 5, dpi = 300)
+```
+
+## Carbon quota (SeaFlow #740 and #751)
+
+Carbon quotas were measured by CHN analysis on axenic cultures and normalized
+to cell abundance from a BD Influx
+([fsc-poc-calibration](https://github.com/armbrustlab/fsc-poc-calibration)).
+The same cultures were run on SeaFlow #740 and #751.
+
+**Limitation:** in these files `norm.fsc` was rounded to two decimals at the
+time of the original analysis. For *Prochlorococcus* (norm.fsc = 0.02–0.09) this
+rounding alone is up to ±25 % in scatter. The unrounded values can't be
+recovered.
+
+```{r qc-data}
+qc <- map_dfr(c("740", "751"), function(inst) {
+  read_csv(sprintf("data/cultures/%s-Qc-cultures.csv", inst), show_col_types = FALSE) %>%
+    transmute(instrument = inst, species = Sample.ID,
+              norm_fsc = norm.fsc, norm_fsc_sd = norm.fsc.sd,
+              observed = pgC.cell, observed_sd = pgC.cell.sd) %>%
+    predict_all(inst, fsc_to_qc)
+})
+
+qc %>% mutate(across(where(is.numeric), ~ signif(.x, 3)))
+```
+
+```{r qc-stats}
+qc %>% group_by(instrument) %>% score() %>%
+  mutate(across(where(is.numeric), ~ signif(.x, 3)))
+```
+
+```{r qc-plot, fig.height = 5}
+curve_qc <- map_dfr(c("740", "751"), function(inst) {
+  tibble(instrument = inst,
+         s = 10^seq(log10(SCATTER_RANGE[1]), log10(SCATTER_RANGE[2]), length.out = 400)) %>%
+    mutate(mid = fsc_to_qc(s, inst, "mid", coefs),
+           lwr = fsc_to_qc(s, inst, "lwr", coefs),
+           upr = fsc_to_qc(s, inst, "upr", coefs))
+})
+
+q1 <- ggplot(qc, aes(norm_fsc, observed)) +
+  geom_ribbon(data = curve_qc, aes(x = s, ymin = lwr, ymax = upr),
+              inherit.aes = FALSE, fill = "grey85") +
+  geom_line(data = curve_qc, aes(s, mid), colour = "red3", linewidth = 0.9) +
+  geom_errorbar(aes(ymin = pmax(observed - observed_sd, 1e-3),
+                    ymax = observed + observed_sd), colour = "grey50", width = 0) +
+  geom_point(aes(fill = species), shape = 21, size = 3) +
+  scale_x_scatter(limits = c(0.005, 20)) +
+  scale_y_log10(breaks = c(0.01, 0.1, 1, 10, 100)) +
+  facet_wrap(~ paste("SeaFlow #", instrument)) +
+  labs(x = "Normalized forward scatter",
+       y = expression(Q[c]~(pgC~cell^-1)), fill = NULL) +
+  theme_calib() + theme(legend.text = element_text(face = "italic", size = 8))
+
+q2 <- ggplot(qc, aes(observed, pred_mid, colour = instrument)) +
+  geom_abline(linetype = 2) +
+  geom_errorbar(aes(ymin = pred_lwr, ymax = pred_upr), width = 0, alpha = 0.5) +
+  geom_point(size = 2.5) +
+  scale_x_log10() + scale_y_log10() + coord_equal() +
+  labs(x = expression(Observed~Q[c]~(pgC~cell^-1)),
+       y = expression(Predicted~Q[c]~(pgC~cell^-1)), colour = "SeaFlow") +
+  theme_calib()
+
+gridExtra::grid.arrange(q1, q2, ncol = 2, widths = c(2, 1))
+ggsave("output/figures/culture_qc_740_751.png",
+       gridExtra::arrangeGrob(q1, q2, ncol = 2, widths = c(2, 1)),
+       width = 14, height = 5, dpi = 300)
+```
+
+## Output
+
+```{r write}
+write_csv(bind_rows(size %>% mutate(instrument = "740", variable = "diameter"),
+                    qc %>% mutate(variable = "Qc")) %>%
+            select(variable, instrument, species, norm_fsc, norm_fsc_sd,
+                   observed, observed_sd, pred_mid, pred_lwr, pred_upr),
+          "output/culture_validation.csv")
+```
+
+```{r session}
+sessionInfo()
+```
