@@ -22,7 +22,7 @@ one row per `variable` (`diameter` or `Qc`) × `instrument` × refractive `index
    `fsc_lin = 10^((fsc_small / 2^16) * 3.5)`.
 2. Normalize by the linear forward scatter of **1 µm beads** run on the same
    instrument with the same settings: `s = fsc_lin / fsc_lin_1um_beads`.
-3. Evaluate the polynomial: `log10(y) = a0 + a1·x + a2·x² + a3·x³ + a4·x⁴`, with
+3. Evaluate the polynomial: `log10(y) = a0 + a1·x + a2·x² + a3·x³`, with
    `x = log10(s)`, and `y` the diameter (µm) or Qc (pgC cell⁻¹).
 
 The polynomials are valid for `0.0005 ≤ s ≤ 20` (`scatter_min`, `scatter_max`).
@@ -75,12 +75,16 @@ deterministic.
 | 130 | 904 | 0.802 | 0.989 | 0.091 | 14 |
 
 The calibrated Mie curves for cells (n = 1.36, 1.38, 1.41) are summarized by
-degree-4 polynomials in log–log space, the simplest model that follows the
-curves closely: RMSE 0.024–0.038 log10 diameter (≈ 6–9 %) relative to the raw
-Mie curve, which is small compared with the spread between refractive indices.
-AIC and BIC were compared for degrees 2–10 but keep decreasing up to degree 10.
-The curve is exact and noise-free, so they always reward fitting more of the
-Mie resonances (see notebook 2). Qc follows
+degree-3 polynomials in log–log space. Degree 3 keeps the nearly constant
+log–log slope of the Mie curve for small particles (*Prochlorococcus* and
+*Synechococcus*): within ~5 % of the Mie curve for normalized scatter < 0.2.
+Degree 4 fits the whole range slightly better, but it bends at the low end (up
+to ~10 % from the Mie curve). Over the whole range, the degree-3 RMSE is
+0.024–0.049 log10 diameter (≈ 6–12 %), small compared with the spread between
+refractive indices. AIC and BIC were compared for degrees 2–10 but keep
+decreasing up to degree 10. The curve is exact and noise-free, so they always
+reward fitting more of the Mie resonances (see notebook 2 and
+`output/figures/polynomial_degree3_vs_4.png`). Qc follows
 from diameter assuming spheres and Menden-Deuer & Lessard (2000) for protists
 < 3000 µm³: `Qc = 0.261 × V^0.860`. The Qc polynomial is an exact linear
 transform of the diameter polynomial.
@@ -92,10 +96,10 @@ tricornutum* (not spherical) is excluded.
 
 | test | SeaFlow | cultures | predicted/observed (geometric mean) | RMSE (log10) | r (log) | within n = 1.36–1.41 band |
 |---|---|---|---|---|---|---|
-| diameter | 740 | 9 | 0.80 | 0.13 | 0.99 | 8 / 9 |
-| diameter, ≤ 6 µm | 740 | 6 | 0.88 | 0.08 | 0.98 | 5 / 6 |
-| Qc | 740 | 10 | 0.80 | 0.18 | 0.99 | 9 / 10 |
-| Qc | 751 | 10 | 0.85 | 0.17 | 0.99 | 10 / 10 |
+| diameter | 740 | 9 | 0.80 | 0.14 | 0.99 | 8 / 9 |
+| diameter, ≤ 6 µm | 740 | 6 | 0.91 | 0.07 | 0.98 | 6 / 6 |
+| Qc | 740 | 10 | 0.81 | 0.17 | 0.99 | 9 / 10 |
+| Qc | 751 | 10 | 0.89 | 0.18 | 0.99 | 10 / 10 |
 
 ![Diameter validation](output/figures/culture_diameter_740.png)
 ![Qc validation](output/figures/culture_qc_740_751.png)
@@ -112,8 +116,9 @@ four instruments (see `output/figures/bead_residuals.png`). #989 performs like
 
 * Beads span 0.3–5.7 µm. Diameters above ~6 µm are extrapolated, and the two
   largest cultures (11.5 and 15.8 µm) are underestimated by ~35–50 %.
-* The degree-4 polynomial departs most from the Mie curve at the low end of the
-  range (normalized scatter < 0.001, up to ~0.1 log10).
+* The polynomial smooths the first Mie resonance step (normalized scatter
+  ≈ 1–3, cells of ≈ 3–6 µm), where it differs from the raw Mie curve by up to
+  ~20 %.
 
 ## Reproducing the analysis
 
